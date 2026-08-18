@@ -57,8 +57,15 @@ pub enum ClientKeybindings {
 pub enum ClientLaunchMode {
     /// Full app client.
     App,
-    /// Direct terminal attach client.
+    /// Direct terminal attach client. The server renders the pane's viewport
+    /// and sends a diff; the client paints it on the alternate screen.
     TerminalAttach,
+    /// Direct terminal attach that forwards the pane's raw output instead of a
+    /// rendered diff. The client stays on the primary screen and writes the
+    /// bytes through, so the host terminal does the scrolling and keeps the
+    /// scrollback -- the one thing a repainted viewport cannot give it.
+    /// Attach in every other respect: exclusive, resize-owning, same detach.
+    TerminalStream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -2771,6 +2771,7 @@ impl HeadlessServer {
                 writer,
                 render_encoding,
                 direct_attach_requested,
+                stream_requested,
             } => {
                 if self.handoff_in_progress {
                     if let Ok(message) =
@@ -2814,6 +2815,11 @@ impl HeadlessServer {
                         Some(writer),
                     ),
                 );
+                if stream_requested {
+                    if let Some(client) = self.clients.get_mut(&client_id) {
+                        client.stream = true;
+                    }
+                }
                 if !direct_attach_requested {
                     self.foreground_client_id = Some(client_id);
                 }
@@ -5371,6 +5377,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            stream_requested: false,
             writer: writer_a,
         }));
         assert_eq!(
@@ -5395,6 +5402,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            stream_requested: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -5435,6 +5443,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            stream_requested: false,
             writer: writer_a,
         }));
         assert_eq!(server.app.state.config_diagnostic, without_keybindings);
@@ -5448,6 +5457,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            stream_requested: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -5491,6 +5501,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            stream_requested: false,
             writer,
         }));
         server.app.state.mode = crate::app::Mode::Settings;
@@ -5566,6 +5577,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_config.live_keybinds().unwrap())),
             direct_attach_requested: false,
+            stream_requested: false,
             writer: writer_a,
         }));
         server.app.state.mode = crate::app::Mode::Settings;
@@ -5586,6 +5598,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            stream_requested: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -5620,6 +5633,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            stream_requested: false,
             writer,
         }));
         assert!(server.clients.contains_key(&7));
@@ -5685,6 +5699,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            stream_requested: false,
             writer,
         }));
         control_rx
@@ -6097,6 +6112,7 @@ next_tab = ""
             render_encoding,
             keybindings: None,
             direct_attach_requested: false,
+            stream_requested: false,
             writer,
         }));
 
@@ -6131,6 +6147,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            stream_requested: false,
             writer,
         }));
 
@@ -6164,6 +6181,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            stream_requested: false,
             writer,
         }));
         assert!(server.has_app_client());
@@ -6264,6 +6282,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            stream_requested: false,
             writer,
         }));
         assert!(
@@ -8243,6 +8262,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            stream_requested: false,
             writer,
         }));
         assert!(

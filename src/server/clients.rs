@@ -34,6 +34,14 @@ pub(crate) struct ClientConnection {
     pub(crate) mode: ClientConnectionMode,
     /// True after the handshake for clients that will switch into direct terminal attach mode.
     pub(crate) pending_terminal_attach: bool,
+    /// True when this attach forwards the pane's raw output instead of a
+    /// rendered diff. Deliberately a flag rather than a `ClientConnectionMode`
+    /// variant: a stream client is a terminal attach in every respect that the
+    /// rest of the server cares about -- exclusive ownership, the resize lock,
+    /// detach handling -- and differs only in how output reaches it. A variant
+    /// would have to be repeated at every match on the mode to say "same as
+    /// attach".
+    pub(crate) stream: bool,
     /// Client-local app keybindings. None means use the server's keybindings.
     pub(crate) keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
     /// The client's terminal size after clamping.
@@ -112,6 +120,7 @@ impl ClientConnection {
         Self {
             mode,
             pending_terminal_attach,
+            stream: false,
             keybindings,
             terminal_size,
             cell_size,
@@ -298,7 +307,12 @@ pub(crate) fn render_targets(
     let mut targets: Vec<RenderTarget> = clients
         .iter()
         .filter(|(_, client)| {
+            // A stream client is fed raw pane output as the pty produces it,
+            // so it has no frame to be a target for. Rendering one anyway
+            // would interleave a repainted viewport with the byte stream and
+            // corrupt both.
             client.writer.is_some()
+                && !client.stream
                 && (client.is_full_app_client()
                     || matches!(
                         client.mode,

@@ -291,6 +291,8 @@ pub(crate) enum ServerEvent {
         render_encoding: RenderEncoding,
         keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
         direct_attach_requested: bool,
+        /// The attach forwards raw pane output rather than a rendered diff.
+        stream_requested: bool,
         writer: ClientWriter,
     },
     /// A client sent an input message.
@@ -515,6 +517,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        stream_requested,
     ) = match hello {
         ClientMessage::Hello {
             version,
@@ -563,7 +566,11 @@ pub(crate) fn handle_client_handshake(
                 cell_height_px,
                 requested_encoding,
                 keybindings,
-                launch_mode == ClientLaunchMode::TerminalAttach,
+                matches!(
+                    launch_mode,
+                    ClientLaunchMode::TerminalAttach | ClientLaunchMode::TerminalStream
+                ),
+                launch_mode == ClientLaunchMode::TerminalStream,
             )
         }
         _ => {
@@ -618,6 +625,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        stream_requested,
         writer,
     });
 
@@ -1203,6 +1211,7 @@ new_tab = "ctrl+notakey"
                 render_encoding,
                 keybindings,
                 direct_attach_requested,
+                stream_requested,
                 writer,
             } => {
                 assert_eq!(client_id, 42);
