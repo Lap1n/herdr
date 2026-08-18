@@ -28,7 +28,9 @@ use crossterm::event::{
 #[cfg(unix)]
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 #[cfg(not(windows))]
-use crossterm::event::{PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use crossterm::terminal::{DisableLineWrap, EnableLineWrap};
 use interprocess::local_socket::traits::Stream as _;
@@ -101,6 +103,11 @@ struct AttachEscapeState;
 #[cfg(unix)]
 struct AttachEscapeState {
     pending_prefix: bool,
+    /// Read bare cursor keys as wheel notches rather than keystrokes.
+    ///
+    /// Only sound while the client holds the Kitty event-type flag, which is
+    /// what stops a real arrow press from reaching us in the same shape.
+    wheel_scroll: bool,
 }
 
 #[derive(Debug)]
@@ -126,7 +133,7 @@ impl AttachEscapeState {
         data: Vec<u8>,
         viewport_rows: u16,
         mouse_scroll_lines: usize,
-    ) -> AttachInputAction {
+    ) -> Vec<AttachInputAction> {
         const PREFIX: u8 = 0x02; // Ctrl+B
 
         let mut output = Vec::with_capacity(data.len());
@@ -134,7 +141,7 @@ impl AttachEscapeState {
             if self.pending_prefix {
                 self.pending_prefix = false;
                 match byte {
-                    b'q' => return AttachInputAction::Detach,
+                    b'q' => return vec![AttachInputAction::Detach],
                     PREFIX => output.push(PREFIX),
                     other => {
                         output.push(PREFIX);
@@ -152,15 +159,126 @@ impl AttachEscapeState {
         }
 
         if output.is_empty() {
-            AttachInputAction::None
-        } else if let Some(action) =
-            attach_scroll_action(&output, viewport_rows, mouse_scroll_lines)
-        {
-            action
-        } else {
-            AttachInputAction::Forward(output)
+            return vec![AttachInputAction::None];
+        }
+        if self.wheel_scroll {
+            return attach_wheel_actions(&output, viewport_rows, mouse_scroll_lines);
+        }
+        match attach_scroll_action(&output, viewport_rows, mouse_scroll_lines) {
+            Some(action) => vec![action],
+            None => vec![AttachInputAction::Forward(output)],
         }
     }
+}
+
+/// Split one read of host input into viewport scrolls and bytes for the pane.
+///
+/// Ghostty answers the wheel with DECSET 1007 cursor keys, whose bytes are the
+/// legacy encoding of a real arrow press. The two only come apart once this
+/// client has pushed the Kitty event-type flag: ghostty writes the 1007
+/// sequences as literals, bypassing its key encoder, so a bare form can no
+/// longer have come from the keyboard.
+///
+/// Notches are netted out instead of forwarded one at a time. Ghostty sends
+/// several sequences per notch, and a reversal inside a single read should
+/// land where the user is looking rather than scrolling twice.
+#[cfg(unix)]
+fn attach_wheel_actions(
+    data: &[u8],
+    viewport_rows: u16,
+    mouse_scroll_lines: usize,
+) -> Vec<AttachInputAction> {
+    let mut forward: Vec<u8> = Vec::with_capacity(data.len());
+    let mut net: i32 = 0;
+
+    for ranged in crate::raw_input::parse_raw_input_bytes_with_ranges(data) {
+        let source = data
+            .get(ranged.start..ranged.start.saturating_add(ranged.len))
+            .unwrap_or(&[]);
+        // Mouse reports, bracketed paste and host replies are not the wheel's
+        // doing, and re-encoding them is not this function's business.
+        let crate::raw_input::RawInputEvent::Key(key) = ranged.event else {
+            forward.extend_from_slice(source);
+            continue;
+        };
+
+        match bare_cursor_scroll(&key) {
+            Some(AttachScrollDirection::Up) => net += 1,
+            Some(AttachScrollDirection::Down) => net -= 1,
+            None => forward.extend_from_slice(&pane_bytes_for(key, source)),
+        }
+    }
+
+    let mut actions = Vec::new();
+    if net != 0 {
+        actions.push(AttachInputAction::Scroll {
+            // Not `PageKey`: its fallback forwards the original bytes when the
+            // pane owns the key, which is how the arrows got into the agent in
+            // the first place. `Wheel` routes on what the pane asked for --
+            // a mouse report, an alternate scroll, or herdr's own scrollback.
+            source: AttachScrollSource::Wheel,
+            direction: if net > 0 {
+                AttachScrollDirection::Up
+            } else {
+                AttachScrollDirection::Down
+            },
+            // Ghostty has already applied its scroll multiplier by sending one
+            // sequence per line, so the count is the distance.
+            lines: net.unsigned_abs().min(u16::MAX as u32) as u16,
+            // 1007 carries no pointer position; panes that want a mouse report
+            // get the wheel at the origin, which is the most this encoding can
+            // say.
+            column: None,
+            row: None,
+            modifiers: KeyModifiers::empty().bits(),
+        });
+    }
+    if !forward.is_empty() {
+        match attach_scroll_action(&forward, viewport_rows, mouse_scroll_lines) {
+            Some(action) => actions.push(action),
+            None => actions.push(AttachInputAction::Forward(forward)),
+        }
+    }
+    if actions.is_empty() {
+        actions.push(AttachInputAction::None);
+    }
+    actions
+}
+
+/// The sequences ghostty writes for a wheel notch under DECSET 1007. Both
+/// cursor key modes appear because the translation follows DECCKM.
+#[cfg(unix)]
+fn bare_cursor_scroll(key: &crate::input::TerminalKey) -> Option<AttachScrollDirection> {
+    if !key.modifiers.is_empty() || key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match key.vt_bytes()? {
+        b"\x1b[A" | b"\x1bOA" => Some(AttachScrollDirection::Up),
+        b"\x1b[B" | b"\x1bOB" => Some(AttachScrollDirection::Down),
+        _ => None,
+    }
+}
+
+/// What the pane should receive for a key the wheel did not generate.
+///
+/// The Kitty flag is pushed for this client's own benefit -- the pane never
+/// negotiated it -- so a key that arrives Kitty-encoded is encoded again the
+/// way the host would have sent it without the flag. Key releases have no
+/// legacy form and correctly come back empty. Everything else, plain text
+/// included, keeps the bytes it arrived with.
+#[cfg(unix)]
+fn pane_bytes_for(key: crate::input::TerminalKey, source: &[u8]) -> Vec<u8> {
+    if !kitty_encoded(source) {
+        return source.to_vec();
+    }
+    crate::input::encode_terminal_key(key, crate::input::KeyboardProtocol::Legacy)
+}
+
+/// Kitty reports the event type as a sub-parameter, and no legacy sequence
+/// this client can receive uses one.
+#[cfg(unix)]
+fn kitty_encoded(source: &[u8]) -> bool {
+    source.starts_with(b"\x1b[") && source.contains(&b':')
 }
 
 #[cfg(unix)]
@@ -336,7 +454,7 @@ impl From<protocol::FramingError> for ClientError {
 ///
 /// Returns a guard that restores the terminal when dropped.
 fn setup_terminal(mouse_capture: bool) -> io::Result<TerminalGuard> {
-    setup_terminal_with_capabilities(true, mouse_capture)
+    setup_terminal_with_capabilities(true, mouse_capture, false)
 }
 
 /// Sets up a direct attach terminal.
@@ -346,13 +464,17 @@ fn setup_terminal(mouse_capture: bool) -> io::Result<TerminalGuard> {
 /// mouse input, but it also takes click-drag away from the host terminal's own
 /// selection. `ui.mouse_capture` is the existing knob for that trade-off, so
 /// honour it here instead of forcing capture on for every attach.
-fn setup_direct_attach_terminal(mouse_capture: bool) -> io::Result<TerminalGuard> {
-    setup_terminal_with_capabilities(false, mouse_capture)
+fn setup_direct_attach_terminal(
+    mouse_capture: bool,
+    wheel_scroll: bool,
+) -> io::Result<TerminalGuard> {
+    setup_terminal_with_capabilities(false, mouse_capture, wheel_scroll)
 }
 
 fn setup_terminal_with_capabilities(
     enable_client_protocols: bool,
     mouse_capture: bool,
+    wheel_scroll: bool,
 ) -> io::Result<TerminalGuard> {
     ratatui::init();
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
@@ -381,11 +503,21 @@ fn setup_terminal_with_capabilities(
             // With no mouse mode set, ghostty and xterm translate the wheel
             // into cursor keys on the alternate screen (DECSET 1007, on by
             // default). Direct attach is always on the alternate screen, so
-            // every notch arrives as Up/Down and gets forwarded verbatim:
-            // scrolling types arrow keys at whatever is running in the pane.
-            // Nothing here consumes them, so turn the translation off.
-            io::stdout().write_all(b"\x1b[?1007l")?;
-            io::stdout().flush()?;
+            // every notch arrives as Up/Down. Forwarded verbatim they type
+            // arrow keys at whatever is running in the pane.
+            if wheel_scroll {
+                // Keep the translation and make it legible instead. Ghostty
+                // writes the 1007 sequences as literals, so with the event-type
+                // flag pushed a real arrow press carries a parameter the wheel
+                // cannot produce, and the input filter can tell them apart.
+                // Only that one flag: the others reshape keys this client would
+                // then have to translate back for no gain.
+                push_attach_keyboard_flags()?;
+            } else {
+                // Nothing here consumes them, so turn the translation off.
+                io::stdout().write_all(b"\x1b[?1007l")?;
+                io::stdout().flush()?;
+            }
         }
     }
 
@@ -424,7 +556,8 @@ fn setup_terminal_with_capabilities(
     Ok(TerminalGuard {
         reset_modify_other_keys: modify_other_keys_mode.is_some(),
         reset_host_color_scheme_reports: host_color_scheme_reports,
-        reset_alternate_scroll: !enable_client_protocols && !mouse_capture,
+        reset_alternate_scroll: !enable_client_protocols && !mouse_capture && !wheel_scroll,
+        pop_keyboard_flags: !enable_client_protocols && !mouse_capture && wheel_scroll,
         #[cfg(windows)]
         restore_windows_input_mode: windows_virtual_terminal_input.restore_mode,
     })
@@ -439,6 +572,9 @@ struct TerminalGuard {
     reset_modify_other_keys: bool,
     reset_host_color_scheme_reports: bool,
     reset_alternate_scroll: bool,
+    /// Set when the attach path pushed the Kitty event-type flag for the
+    /// wheel; the host stack has to be left the depth it was found at.
+    pop_keyboard_flags: bool,
     #[cfg(windows)]
     restore_windows_input_mode: Option<u32>,
 }
@@ -628,6 +764,23 @@ fn push_keyboard_enhancement_flags() -> io::Result<()> {
     Ok(())
 }
 
+/// The single Kitty flag the attach path needs to tell a real arrow press from
+/// a wheel notch. Deliberately not the full IME-compatible set: disambiguation
+/// and alternate keys would reshape sequences this client only has to undo
+/// again before the pane sees them.
+#[cfg(all(unix, not(windows)))]
+fn push_attach_keyboard_flags() -> io::Result<()> {
+    execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    )
+}
+
+#[cfg(not(all(unix, not(windows))))]
+fn push_attach_keyboard_flags() -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn pop_keyboard_enhancement_flags() -> io::Result<()> {
     execute!(io::stdout(), PopKeyboardEnhancementFlags)
@@ -663,6 +816,9 @@ impl Drop for TerminalGuard {
             let mut out = io::stdout();
             let _ = out.write_all(b"\x1b[?1007h");
             let _ = out.flush();
+        }
+        if self.pop_keyboard_flags {
+            let _ = pop_keyboard_enhancement_flags();
         }
         restore_terminal_state(
             self.reset_modify_other_keys,
@@ -1131,7 +1287,7 @@ fn terminal_control_command_from_json(raw: &str) -> Result<ClientMessage, String
 fn run_client_with_mode(
     requested_encoding: RenderEncoding,
     attach_request: Option<(String, bool)>,
-    attach_escape: Option<AttachEscapeState>,
+    mut attach_escape: Option<AttachEscapeState>,
     log_message: &'static str,
 ) -> io::Result<()> {
     init_logging();
@@ -1139,6 +1295,12 @@ fn run_client_with_mode(
     let loaded_config = crate::config::Config::load();
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let mouse_capture = loaded_config.config.ui.mouse_capture;
+    // Only the attach path reads this: it is the flag that decides whether the
+    // wheel scrolls the pane or types cursor keys into it.
+    let attach_wheel_scroll = loaded_config.config.ui.attach_wheel_scroll;
+    if let Some(escape) = attach_escape.as_mut() {
+        escape.wheel_scroll = attach_wheel_scroll;
+    }
     let mouse_scroll_lines = loaded_config.config.ui.mouse_scroll_lines();
     let redraw_on_focus_gained = loaded_config.config.ui.redraw_on_focus_gained;
     let host_cursor = loaded_config.config.ui.host_cursor;
@@ -1209,7 +1371,7 @@ fn run_client_with_mode(
     // so we don't leave the terminal in raw mode if the server rejects us.
     let direct_attach = attach_escape.is_some();
     let terminal_guard = if direct_attach {
-        setup_direct_attach_terminal(mouse_capture)
+        setup_direct_attach_terminal(mouse_capture, attach_wheel_scroll)
     } else {
         setup_terminal(mouse_capture)
     }
@@ -1428,39 +1590,47 @@ async fn run_client_loop(
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
                 let data = if let Some(attach_escape) = &mut state.attach_escape {
-                    match attach_escape.filter_input(
+                    // One read can carry both a wheel notch and a keystroke, so
+                    // the filter answers with a list rather than a verdict.
+                    let mut forward = Vec::new();
+                    for action in attach_escape.filter_input(
                         data,
                         state.reported_size.1,
                         state.mouse_scroll_lines,
                     ) {
-                        AttachInputAction::Forward(data) => data,
-                        AttachInputAction::Scroll {
-                            source,
-                            direction,
-                            lines,
-                            column,
-                            row,
-                            modifiers,
-                        } => {
-                            let msg = ClientMessage::AttachScroll {
+                        match action {
+                            AttachInputAction::Forward(bytes) => forward.extend_from_slice(&bytes),
+                            AttachInputAction::Scroll {
                                 source,
                                 direction,
                                 lines,
                                 column,
                                 row,
                                 modifiers,
-                            };
-                            if let Err(e) = write_to_server(&mut write_stream, &msg) {
-                                return Err(ClientError::ConnectionLost(e));
+                            } => {
+                                let msg = ClientMessage::AttachScroll {
+                                    source,
+                                    direction,
+                                    lines,
+                                    column,
+                                    row,
+                                    modifiers,
+                                };
+                                if let Err(e) = write_to_server(&mut write_stream, &msg) {
+                                    return Err(ClientError::ConnectionLost(e));
+                                }
                             }
-                            continue;
+                            AttachInputAction::Detach => {
+                                let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
+                                return Ok(());
+                            }
+                            AttachInputAction::None => {}
                         }
-                        AttachInputAction::Detach => {
-                            let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
-                            return Ok(());
-                        }
-                        AttachInputAction::None => continue,
                     }
+                    if forward.is_empty() {
+                        continue;
+                    }
+                    forward
                 } else {
                     let events = crate::raw_input::parse_raw_input_bytes_sync(&data);
                     if crate::raw_input::events_require_host_surface_redraw(
@@ -2669,16 +2839,38 @@ mod tests {
         assert_eq!(output, expected);
     }
 
+    /// Most inputs still resolve to exactly one action; the tests that care
+    /// about a read producing several say so explicitly.
+    #[cfg(unix)]
+    fn filter_one(
+        escape: &mut AttachEscapeState,
+        data: &[u8],
+        viewport_rows: u16,
+        mouse_scroll_lines: usize,
+    ) -> AttachInputAction {
+        let mut actions = escape.filter_input(data.to_vec(), viewport_rows, mouse_scroll_lines);
+        assert_eq!(actions.len(), 1, "expected one action, got {actions:?}");
+        actions.pop().expect("one action")
+    }
+
+    #[cfg(unix)]
+    fn wheel_escape() -> AttachEscapeState {
+        AttachEscapeState {
+            pending_prefix: false,
+            wheel_scroll: true,
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn attach_escape_detaches_on_prefix_q() {
         let mut escape = AttachEscapeState::default();
         assert!(matches!(
-            escape.filter_input(vec![0x02], 24, 3),
+            filter_one(&mut escape, &[0x02], 24, 3),
             AttachInputAction::None
         ));
         assert!(matches!(
-            escape.filter_input(vec![b'q'], 24, 3),
+            filter_one(&mut escape, b"q", 24, 3),
             AttachInputAction::Detach
         ));
     }
@@ -2688,10 +2880,10 @@ mod tests {
     fn attach_escape_sends_literal_prefix_on_double_prefix() {
         let mut escape = AttachEscapeState::default();
         assert!(matches!(
-            escape.filter_input(vec![0x02], 24, 3),
+            filter_one(&mut escape, &[0x02], 24, 3),
             AttachInputAction::None
         ));
-        match escape.filter_input(vec![0x02], 24, 3) {
+        match filter_one(&mut escape, &[0x02], 24, 3) {
             AttachInputAction::Forward(bytes) => assert_eq!(bytes, vec![0x02]),
             other => panic!("expected forwarded prefix, got {other:?}"),
         }
@@ -2702,10 +2894,10 @@ mod tests {
     fn attach_escape_forwards_prefix_before_non_escape_key() {
         let mut escape = AttachEscapeState::default();
         assert!(matches!(
-            escape.filter_input(vec![b'a', 0x02], 24, 3),
+            filter_one(&mut escape, &[b'a', 0x02], 24, 3),
             AttachInputAction::Forward(bytes) if bytes == b"a"
         ));
-        match escape.filter_input(vec![b'x'], 24, 3) {
+        match filter_one(&mut escape, b"x", 24, 3) {
             AttachInputAction::Forward(bytes) => assert_eq!(bytes, vec![0x02, b'x']),
             other => panic!("expected forwarded bytes, got {other:?}"),
         }
@@ -2715,7 +2907,7 @@ mod tests {
     #[test]
     fn attach_escape_turns_wheel_into_scroll_action() {
         let mut escape = AttachEscapeState::default();
-        match escape.filter_input(b"\x1b[<64;11;6M".to_vec(), 24, 7) {
+        match filter_one(&mut escape, b"\x1b[<64;11;6M", 24, 7) {
             AttachInputAction::Scroll {
                 source,
                 direction,
@@ -2739,7 +2931,7 @@ mod tests {
     fn attach_escape_swallows_non_wheel_mouse_reports() {
         let mut escape = AttachEscapeState::default();
         assert!(matches!(
-            escape.filter_input(b"\x1b[<0;11;6M".to_vec(), 24, 7),
+            filter_one(&mut escape, b"\x1b[<0;11;6M", 24, 7),
             AttachInputAction::None
         ));
     }
@@ -2748,7 +2940,7 @@ mod tests {
     #[test]
     fn attach_escape_turns_plain_page_keys_into_scroll_actions() {
         let mut escape = AttachEscapeState::default();
-        match escape.filter_input(b"\x1b[5~".to_vec(), 12, 3) {
+        match filter_one(&mut escape, b"\x1b[5~", 12, 3) {
             AttachInputAction::Scroll {
                 source,
                 direction,
@@ -2767,7 +2959,7 @@ mod tests {
             other => panic!("expected page-up scroll action, got {other:?}"),
         }
 
-        match escape.filter_input(b"\x1b[6~".to_vec(), 12, 3) {
+        match filter_one(&mut escape, b"\x1b[6~", 12, 3) {
             AttachInputAction::Scroll {
                 source,
                 direction,
@@ -2791,9 +2983,181 @@ mod tests {
     #[test]
     fn attach_escape_forwards_modified_page_key() {
         let mut escape = AttachEscapeState::default();
-        match escape.filter_input(b"\x1b[5;5~".to_vec(), 12, 3) {
+        match filter_one(&mut escape, b"\x1b[5;5~", 12, 3) {
             AttachInputAction::Forward(bytes) => assert_eq!(bytes, b"\x1b[5;5~"),
             other => panic!("expected modified page key to forward, got {other:?}"),
+        }
+    }
+
+    /// The whole point of the feature: without the flag these bytes are a
+    /// keystroke and have to reach the pane untouched.
+    #[cfg(unix)]
+    #[test]
+    fn attach_forwards_bare_cursor_keys_when_wheel_scroll_is_off() {
+        let mut escape = AttachEscapeState::default();
+        match filter_one(&mut escape, b"\x1b[A", 24, 3) {
+            AttachInputAction::Forward(bytes) => assert_eq!(bytes, b"\x1b[A"),
+            other => panic!("expected the arrow to reach the pane, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_turns_bare_cursor_keys_into_viewport_scroll() {
+        let mut escape = wheel_escape();
+        for (input, expected) in [
+            (b"\x1b[A".as_slice(), AttachScrollDirection::Up),
+            (b"\x1b[B".as_slice(), AttachScrollDirection::Down),
+            // 1007 follows DECCKM, so the application-mode forms are the wheel too.
+            (b"\x1bOA".as_slice(), AttachScrollDirection::Up),
+            (b"\x1bOB".as_slice(), AttachScrollDirection::Down),
+        ] {
+            match filter_one(&mut escape, input, 24, 3) {
+                AttachInputAction::Scroll {
+                    source,
+                    direction,
+                    lines,
+                    ..
+                } => {
+                    assert_eq!(source, AttachScrollSource::Wheel);
+                    assert_eq!(direction, expected);
+                    assert_eq!(lines, 1);
+                }
+                other => panic!("expected {input:?} to scroll, got {other:?}"),
+            }
+        }
+    }
+
+    /// Ghostty sends one sequence per line, so a notch arrives as a run and
+    /// must not become one scroll per sequence.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_nets_out_a_run_of_notches() {
+        let mut escape = wheel_escape();
+        match filter_one(&mut escape, b"\x1b[A\x1b[A\x1b[A", 24, 3) {
+            AttachInputAction::Scroll {
+                direction, lines, ..
+            } => {
+                assert_eq!(direction, AttachScrollDirection::Up);
+                assert_eq!(lines, 3);
+            }
+            other => panic!("expected one scroll of three lines, got {other:?}"),
+        }
+
+        // A reversal inside one read lands where the user is looking.
+        match filter_one(&mut escape, b"\x1b[A\x1b[A\x1b[B", 24, 3) {
+            AttachInputAction::Scroll {
+                direction, lines, ..
+            } => {
+                assert_eq!(direction, AttachScrollDirection::Up);
+                assert_eq!(lines, 1);
+            }
+            other => panic!("expected the net scroll, got {other:?}"),
+        }
+
+        assert!(matches!(
+            filter_one(&mut escape, b"\x1b[A\x1b[B", 24, 3),
+            AttachInputAction::None
+        ));
+    }
+
+    /// A real arrow press carries the Kitty event type. It must reach the pane,
+    /// and in the legacy shape the pane already understands.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_forwards_real_arrow_presses_as_legacy() {
+        let mut escape = wheel_escape();
+        match filter_one(&mut escape, b"\x1b[1;1:1A", 24, 3) {
+            AttachInputAction::Forward(bytes) => assert_eq!(bytes, b"\x1b[A"),
+            other => panic!("expected a real Up to reach the pane, got {other:?}"),
+        }
+    }
+
+    /// Releases exist only because this client asked for them. The pane never
+    /// did, and a second Enter per keystroke would be a disaster.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_drops_key_releases() {
+        let mut escape = wheel_escape();
+        assert!(matches!(
+            filter_one(&mut escape, b"\x1b[1;1:3A", 24, 3),
+            AttachInputAction::None
+        ));
+    }
+
+    /// Plain text is the overwhelming majority of what an agent is typed, and
+    /// the flag does not reshape it, so it must pass through byte for byte.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_leaves_text_and_control_bytes_alone() {
+        let mut escape = wheel_escape();
+        match filter_one(&mut escape, b"hello\r\t\x1b", 24, 3) {
+            AttachInputAction::Forward(bytes) => assert_eq!(bytes, b"hello\r\t\x1b"),
+            other => panic!("expected verbatim passthrough, got {other:?}"),
+        }
+    }
+
+    /// Typing while scrolling is one read with both in it.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_splits_a_mixed_read() {
+        let mut escape = wheel_escape();
+        let actions = escape.filter_input(b"\x1b[Aa\x1b[A".to_vec(), 24, 3);
+        assert_eq!(actions.len(), 2, "expected a scroll and a forward");
+        match &actions[0] {
+            AttachInputAction::Scroll {
+                direction, lines, ..
+            } => {
+                assert_eq!(*direction, AttachScrollDirection::Up);
+                assert_eq!(*lines, 2);
+            }
+            other => panic!("expected the scroll first, got {other:?}"),
+        }
+        match &actions[1] {
+            AttachInputAction::Forward(bytes) => assert_eq!(bytes, b"a"),
+            other => panic!("expected the keystroke to survive, got {other:?}"),
+        }
+    }
+
+    /// Ctrl+B q still detaches, and the page keys still scroll, with the flag on.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_keeps_prefix_and_page_keys() {
+        let mut escape = wheel_escape();
+        assert!(matches!(
+            filter_one(&mut escape, &[0x02], 24, 3),
+            AttachInputAction::None
+        ));
+        assert!(matches!(
+            filter_one(&mut escape, b"q", 24, 3),
+            AttachInputAction::Detach
+        ));
+
+        let mut escape = wheel_escape();
+        match filter_one(&mut escape, b"\x1b[5~", 12, 3) {
+            AttachInputAction::Scroll {
+                source, direction, ..
+            } => {
+                assert_eq!(
+                    source,
+                    AttachScrollSource::PageKey {
+                        input: b"\x1b[5~".to_vec()
+                    }
+                );
+                assert_eq!(direction, AttachScrollDirection::Up);
+            }
+            other => panic!("expected page-up to scroll, got {other:?}"),
+        }
+    }
+
+    /// A modified arrow is a real keypress whatever the flag says.
+    #[cfg(unix)]
+    #[test]
+    fn attach_wheel_scroll_forwards_modified_cursor_keys() {
+        let mut escape = wheel_escape();
+        match filter_one(&mut escape, b"\x1b[1;5A", 24, 3) {
+            AttachInputAction::Forward(bytes) => assert_eq!(bytes, b"\x1b[1;5A"),
+            other => panic!("expected ctrl+Up to reach the pane, got {other:?}"),
         }
     }
 

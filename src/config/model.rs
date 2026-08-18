@@ -796,6 +796,12 @@ pub struct UiConfig {
     pub mobile_width_threshold: u16,
     /// Capture mouse input for Herdr's mouse UI. Default: true.
     pub mouse_capture: bool,
+    /// Scroll the attached pane's viewport with the wheel in `terminal attach`
+    /// windows, without capturing the mouse. Ghostty translates the wheel into
+    /// cursor keys there (DECSET 1007); enabling this pushes a Kitty keyboard
+    /// flag so real arrow presses stay distinguishable from wheel-generated
+    /// ones, and the wheel scrolls instead of typing. Default: false.
+    pub attach_wheel_scroll: bool,
     /// Copy text selected with the mouse. Default: true.
     pub copy_on_select: bool,
     /// Host cursor policy. Default: auto.
@@ -1014,6 +1020,7 @@ impl Default for UiConfig {
             sidebar_collapsed_mode: SidebarCollapsedModeConfig::Compact,
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
+            attach_wheel_scroll: false,
             copy_on_select: true,
             host_cursor: HostCursorModeConfig::Auto,
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),
