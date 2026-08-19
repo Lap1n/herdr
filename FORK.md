@@ -45,32 +45,28 @@ The branch still exists at `origin/attach-wheel-scroll` if the frame transport
 ever needs it back. Do not merge it without a reason: the whole point of
 dropping it was the rebase cost.
 
-## Which of these can go upstream
+## Upstreaming: don't, without asking first
 
-**None of it can go upstream as a pull request.** `CONTRIBUTING.md` reads as
-though a focused non-maintainer `fix:` PR is acceptable, and that reading is
-wrong. The enforced policy is `.github/APPROVED_CONTRIBUTORS`: a gate bot closes
-any implementation PR from anyone not on that list, within seconds, regardless
-of size or quality. Both fix branches were opened as PRs (#2990, #2991) and shut
-in under a minute. Do not spend the effort again.
+Nothing here goes upstream unless the repo owner says so. That is a decision
+about publishing under his GitHub identity on someone else's project, not a
+technical one, and it is not implied by any instruction to work on the fork.
 
-The sanctioned route for a bug is an issue on the bug template, and the policy
-is explicit that a report neither reserves the work nor authorises a patch:
-accepted fixes are implemented by the maintainer's own agents. Both fixes are
-filed that way and are open:
+What was learned the expensive way, so nobody has to repeat it:
 
-| issue | branch it corresponds to |
-| --- | --- |
-| [#2992](https://github.com/herdrdev/herdr/issues/2992) | `fix-attach-mouse-capture` |
-| [#2993](https://github.com/herdrdev/herdr/issues/2993) | `fix-attach-wheel-arrows` |
+`CONTRIBUTING.md` reads as though a focused non-maintainer `fix:` PR is
+acceptable. That reading is wrong. The enforced policy is
+`.github/APPROVED_CONTRIBUTORS`, an eight-name allowlist, and a gate bot closes
+any implementation PR from anyone else within seconds regardless of size or
+quality. The sanctioned route for a bug is an issue on the bug template, and
+even then the policy states plainly that a report neither reserves the work nor
+authorises a patch: accepted fixes are written by the maintainer's own agents.
 
-If either is fixed upstream, drop the corresponding commit from the stack on the
-next rebase rather than resolving a conflict against their version of it.
+Two PRs (#2990, #2991) and two issues (#2992, #2993) were opened and then
+retracted. All four are closed. Do not reopen them or file replacements.
 
-`attach-stream` is further out still. It adds a config option and a protocol
-variant, which needs a Discussion rather than an issue, and upstream #1393 was
-closed without addressing the underlying "no scrollback in an attach window"
-complaint, so there is no visible appetite. Assume we carry it indefinitely.
+So assume every change here is ours to carry indefinitely, and optimise for that
+instead: keep the stack linear, keep each commit self-contained, and keep the
+rebase to one command. That is what the shape of this branch is for.
 
 ## Rebasing onto a new upstream release
 
