@@ -796,6 +796,12 @@ pub struct UiConfig {
     pub mobile_width_threshold: u16,
     /// Capture mouse input for Herdr's mouse UI. Default: true.
     pub mouse_capture: bool,
+    /// Forward the pane's raw output to `terminal attach` windows instead of a
+    /// server-rendered diff, and stay off the alternate screen. The host
+    /// terminal then does the scrolling and keeps its own scrollback, so its
+    /// native scrollback keys, search and selection work in an attach window.
+    /// Costs herdr's server-side viewport scroll, which the host replaces, and
+    pub attach_stream: bool,
     /// Copy text selected with the mouse. Default: true.
     pub copy_on_select: bool,
     /// Host cursor policy. Default: auto.
@@ -1014,6 +1020,7 @@ impl Default for UiConfig {
             sidebar_collapsed_mode: SidebarCollapsedModeConfig::Compact,
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
+            attach_stream: false,
             copy_on_select: true,
             host_cursor: HostCursorModeConfig::Auto,
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),

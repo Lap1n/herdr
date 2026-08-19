@@ -11,5 +11,6 @@ pub mod headless;
 pub(crate) mod keybindings;
 pub(crate) mod notifications;
 pub(crate) mod render_stream;
+pub(crate) mod stream_sinks;
 pub mod socket_paths;
 pub(crate) mod terminal_attach;
