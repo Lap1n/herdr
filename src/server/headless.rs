@@ -261,6 +261,10 @@ const MIN_ROWS: u16 = 24;
 /// Timeout for in-flight API requests during shutdown.
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
+/// History replayed to a stream client when it attaches, so its window opens
+/// on the pane's recent past rather than a blank screen. Matches the cap the
+/// `pane read` API applies to a `recent` snapshot.
+const STREAM_REPLAY_LINES: usize = 1000;
 
 /// How often the idle headless loop wakes to poll the local listener for new
 /// client connections.
@@ -1494,6 +1498,10 @@ impl HeadlessServer {
         self.app.clear_input_source(client_id);
         self.send_client_graphics_cleanup(client_id);
         let removed = self.clients.remove(&client_id);
+        // Before the mode check below: a stream client that never finished
+        // attaching still holds a sink, and a stale sink would send a dead
+        // client's pane output into a closed channel forever.
+        crate::server::stream_sinks::unregister(client_id);
         if let Some(removed) = removed {
             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
             if let ClientConnectionMode::TerminalAttach { terminal_id } = removed.mode {
@@ -2666,7 +2674,82 @@ impl HeadlessServer {
         if let Some(runtime) = self.app.terminal_runtimes.get(&real_terminal_id) {
             runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
         }
+        if self.clients.get(&client_id).is_some_and(|c| c.stream) {
+            self.begin_terminal_stream(client_id, &real_terminal_id);
+        }
         true
+    }
+
+    /// Points a freshly attached stream client at its pane and gives it the
+    /// history it missed.
+    ///
+    /// The replay is best effort by design. Output racing in between the
+    /// snapshot and the first forwarded read can duplicate a line, and the
+    /// alternative -- holding the pty reader still while the snapshot is
+    /// taken -- would stall a pane for every attach to avoid a cosmetic seam
+    /// the user scrolls past once.
+    fn begin_terminal_stream(
+        &mut self,
+        client_id: u64,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        let Some(pane_id) = self.pane_for_terminal_id(terminal_id) else {
+            warn!(client_id, %terminal_id, "stream attach found no pane for the terminal");
+            return;
+        };
+        let replay = self
+            .app
+            .terminal_runtimes
+            .get(terminal_id)
+            .map(|runtime| runtime.recent_ansi_snapshot(STREAM_REPLAY_LINES).text);
+        let Some(writer) = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.writer.as_ref())
+            .map(|writer| writer.control.clone())
+        else {
+            return;
+        };
+        crate::server::stream_sinks::register(pane_id, client_id, writer);
+        if let Some(text) = replay.filter(|text| !text.is_empty()) {
+            // Straight to this client rather than through the sink table: the
+            // pane's other viewers already have this history on their screens.
+            self.send_to_client(
+                client_id,
+                ServerMessage::Terminal(crate::protocol::TerminalFrame {
+                    seq: 0,
+                    width: 0,
+                    height: 0,
+                    full: true,
+                    bytes: text.into_bytes(),
+                }),
+            );
+        }
+        info!(client_id, %terminal_id, pane = pane_id.raw(), "terminal stream client connected");
+    }
+
+    /// The pane hosting `terminal_id`. The pty reader tags its output with a
+    /// pane, so a stream sink has to be keyed the same way.
+    fn pane_for_terminal_id(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<crate::layout::PaneId> {
+        if let Some(popup) = self
+            .app
+            .state
+            .popup_pane
+            .as_ref()
+            .filter(|popup| &popup.terminal_id == terminal_id)
+        {
+            return Some(popup.pane_id);
+        }
+        self.app.state.workspaces.iter().find_map(|workspace| {
+            workspace.tabs.iter().find_map(|tab| {
+                tab.panes.iter().find_map(|(pane_id, pane)| {
+                    (pane.attached_terminal_id == *terminal_id).then_some(*pane_id)
+                })
+            })
+        })
     }
 
     fn client_is_pending_terminal_mode(&self, client_id: u64) -> bool {

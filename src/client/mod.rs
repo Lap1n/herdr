@@ -471,6 +471,32 @@ fn setup_direct_attach_terminal(
     setup_terminal_with_capabilities(false, mouse_capture, wheel_scroll)
 }
 
+/// Sets up a streaming attach terminal.
+///
+/// The one that does not call `ratatui::init()`. That call is what puts every
+/// other client on the alternate screen, and ghostty builds its alternate
+/// screen with no scrollback at all, so a window that lives there can never
+/// have history for its own scrollback keys to move. A stream client writes
+/// the pane's output to the primary screen instead and lets the host terminal
+/// scroll, which is the whole point of the mode.
+///
+/// Raw mode still, because keystrokes have to reach the pane rather than the
+/// host's line editor. No mouse capture and no keyboard flags: the host owns
+/// the wheel and the scrollback here, so there is nothing to take from it.
+fn setup_stream_attach_terminal() -> io::Result<TerminalGuard> {
+    crossterm::terminal::enable_raw_mode()?;
+    crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
+    Ok(TerminalGuard {
+        reset_modify_other_keys: false,
+        reset_host_color_scheme_reports: false,
+        reset_alternate_scroll: false,
+        pop_keyboard_flags: false,
+        stream_attach: true,
+        #[cfg(windows)]
+        restore_windows_input_mode: None,
+    })
+}
+
 fn setup_terminal_with_capabilities(
     enable_client_protocols: bool,
     mouse_capture: bool,
@@ -557,6 +583,7 @@ fn setup_terminal_with_capabilities(
         reset_modify_other_keys: modify_other_keys_mode.is_some(),
         reset_host_color_scheme_reports: host_color_scheme_reports,
         reset_alternate_scroll: !enable_client_protocols && !mouse_capture && !wheel_scroll,
+        stream_attach: false,
         pop_keyboard_flags: !enable_client_protocols && !mouse_capture && wheel_scroll,
         #[cfg(windows)]
         restore_windows_input_mode: windows_virtual_terminal_input.restore_mode,
@@ -575,6 +602,9 @@ struct TerminalGuard {
     /// Set when the attach path pushed the Kitty event-type flag for the
     /// wheel; the host stack has to be left the depth it was found at.
     pop_keyboard_flags: bool,
+    /// Set for a streaming attach, which never entered the alternate screen
+    /// and so must not be torn down as though it had.
+    stream_attach: bool,
     #[cfg(windows)]
     restore_windows_input_mode: Option<u32>,
 }
@@ -812,6 +842,14 @@ fn disable_windows_win32_input_mode(writer: &mut impl std::io::Write) -> io::Res
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if self.stream_attach {
+            // Nothing to undo but raw mode. `restore_terminal_state` ends with
+            // `ratatui::restore()`, which leaves the alternate screen -- and
+            // leaving one this client never entered would wipe the pane output
+            // the user is here to keep.
+            let _ = crossterm::terminal::disable_raw_mode();
+            return;
+        }
         if self.reset_alternate_scroll {
             let mut out = io::stdout();
             let _ = out.write_all(b"\x1b[?1007h");
@@ -917,6 +955,7 @@ fn do_handshake(
     cell_height_px: u32,
     requested_encoding: RenderEncoding,
     direct_attach_requested: bool,
+    stream_requested: bool,
 ) -> Result<RenderEncoding, ClientError> {
     stream
         .set_nonblocking(false)
@@ -931,10 +970,10 @@ fn do_handshake(
         cell_height_px,
         requested_encoding,
         keybindings: requested_keybindings(),
-        launch_mode: if direct_attach_requested {
-            ClientLaunchMode::TerminalAttach
-        } else {
-            ClientLaunchMode::App
+        launch_mode: match (direct_attach_requested, stream_requested) {
+            (true, true) => ClientLaunchMode::TerminalStream,
+            (true, false) => ClientLaunchMode::TerminalAttach,
+            (false, _) => ClientLaunchMode::App,
         },
     };
     protocol::write_message(stream, &hello)
@@ -1110,6 +1149,7 @@ fn connect_terminal_session_stream(
         0,
         RenderEncoding::TerminalAnsi,
         true,
+        false,
     ) {
         Ok(RenderEncoding::TerminalAnsi) => {}
         Ok(encoding) => {
@@ -1305,6 +1345,9 @@ fn run_client_with_mode(
     let redraw_on_focus_gained = loaded_config.config.ui.redraw_on_focus_gained;
     let host_cursor = loaded_config.config.ui.host_cursor;
     let direct_attach_requested = attach_request.is_some();
+    // Only meaningful for an attach: it swaps the rendered viewport for the
+    // pane's own bytes and leaves the host terminal to do the scrolling.
+    let attach_stream = direct_attach_requested && loaded_config.config.ui.attach_stream;
     #[cfg(unix)]
     let remote_image_paste_key = client_remote_image_paste_key(&loaded_config.config);
     let kitty_graphics_enabled =
@@ -1348,6 +1391,7 @@ fn run_client_with_mode(
         cell_height_px,
         requested_encoding,
         direct_attach_requested,
+        attach_stream,
     ) {
         Ok(encoding) => encoding,
         Err(err) => {
@@ -1370,7 +1414,9 @@ fn run_client_with_mode(
     // Now set up the terminal. This must happen AFTER the handshake succeeds,
     // so we don't leave the terminal in raw mode if the server rejects us.
     let direct_attach = attach_escape.is_some();
-    let terminal_guard = if direct_attach {
+    let terminal_guard = if direct_attach && attach_stream {
+        setup_stream_attach_terminal()
+    } else if direct_attach {
         setup_direct_attach_terminal(mouse_capture, attach_wheel_scroll)
     } else {
         setup_terminal(mouse_capture)

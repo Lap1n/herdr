@@ -19,15 +19,20 @@
 //! the reader would touch every caller for no behavioural gain.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use crate::layout::PaneId;
+use crate::protocol::{ServerMessage, TerminalFrame};
 use crate::server::client_transport::ClientControlWriter;
 
 /// Number of registered sinks, so the reader can skip the lock entirely.
 static SINK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Frame sequence shared by every stream client. Monotonic is all the field
+/// promises, and a stream client never reads it.
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 type SinkTable = Mutex<HashMap<PaneId, Vec<(u64, ClientControlWriter)>>>;
 
@@ -85,6 +90,33 @@ pub(crate) fn broadcast(pane_id: PaneId, framed: &[u8]) {
         // thread that cannot take the server's locks anyway.
         let _ = writer.send(framed.to_vec());
     }
+}
+
+/// Frame one read of pane output and hand it to whoever is streaming the pane.
+///
+/// Called from the pty reader thread, so it does its own framing rather than
+/// borrowing the server's helper. Callers must check [`any_connected`] first;
+/// this takes the lock unconditionally.
+pub(crate) fn forward(pane_id: PaneId, bytes: &[u8]) {
+    // `width`, `height` and `full` describe a rendered frame and mean nothing
+    // for a byte stream. A stream client writes `bytes` and reads none of the
+    // rest, so they carry the pane's output verbatim and nothing else.
+    let message = ServerMessage::Terminal(TerminalFrame {
+        seq: SEQ.fetch_add(1, Ordering::Relaxed),
+        width: 0,
+        height: 0,
+        full: false,
+        bytes: bytes.to_vec(),
+    });
+    let mut framed = Vec::with_capacity(bytes.len() + 64);
+    if let Err(err) = crate::protocol::write_message(&mut framed, &message) {
+        // Dropping output silently would desynchronise the client's screen
+        // with no way to notice, so say so; the stream is best effort but not
+        // quietly lossy.
+        tracing::warn!(pane = pane_id.raw(), %err, "failed to frame pane output for a stream client");
+        return;
+    }
+    broadcast(pane_id, &framed);
 }
 
 #[cfg(test)]

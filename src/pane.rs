@@ -1865,6 +1865,13 @@ impl PaneRuntime {
             let rt = tokio::runtime::Handle::current();
             let delay_rt = rt.clone();
             let on_read = Box::new(move |bytes: &[u8]| {
+                // Before parsing, so a stream client sees the pane's output at
+                // the same moment the terminal model does. Gated because this
+                // is the hot path of every pane: with nobody streaming it is
+                // one relaxed load and no copy.
+                if crate::server::stream_sinks::any_connected() {
+                    crate::server::stream_sinks::forward(pane_id, bytes);
+                }
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
@@ -2025,6 +2032,13 @@ impl PaneRuntime {
             let reported_cwd = reported_cwd.clone();
             let rt = tokio::runtime::Handle::current();
             let on_read = Box::new(move |bytes: &[u8]| {
+                // Same tee as the other pane constructor above. Two of them
+                // exist because panes are built by two paths, and only this
+                // one runs under the headless server -- which is exactly where
+                // a streaming attach client connects.
+                if crate::server::stream_sinks::any_connected() {
+                    crate::server::stream_sinks::forward(pane_id, bytes);
+                }
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);

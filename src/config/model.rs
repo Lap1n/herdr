@@ -802,6 +802,13 @@ pub struct UiConfig {
     /// flag so real arrow presses stay distinguishable from wheel-generated
     /// ones, and the wheel scrolls instead of typing. Default: false.
     pub attach_wheel_scroll: bool,
+    /// Forward the pane's raw output to `terminal attach` windows instead of a
+    /// server-rendered diff, and stay off the alternate screen. The host
+    /// terminal then does the scrolling and keeps its own scrollback, so its
+    /// native scrollback keys, search and selection work in an attach window.
+    /// Costs herdr's server-side viewport scroll, which the host replaces, and
+    /// makes `attach_wheel_scroll` redundant. Default: false.
+    pub attach_stream: bool,
     /// Copy text selected with the mouse. Default: true.
     pub copy_on_select: bool,
     /// Host cursor policy. Default: auto.
@@ -1021,6 +1028,7 @@ impl Default for UiConfig {
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
             attach_wheel_scroll: false,
+            attach_stream: false,
             copy_on_select: true,
             host_cursor: HostCursorModeConfig::Auto,
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),
