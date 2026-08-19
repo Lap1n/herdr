@@ -47,17 +47,30 @@ dropping it was the rebase cost.
 
 ## Which of these can go upstream
 
-Read `CONTRIBUTING.md` first; it is stricter than most.
+**None of it can go upstream as a pull request.** `CONTRIBUTING.md` reads as
+though a focused non-maintainer `fix:` PR is acceptable, and that reading is
+wrong. The enforced policy is `.github/APPROVED_CONTRIBUTORS`: a gate bot closes
+any implementation PR from anyone not on that list, within seconds, regardless
+of size or quality. Both fix branches were opened as PRs (#2990, #2991) and shut
+in under a minute. Do not spend the effort again.
 
-Both `fix-` branches are reproducible bugs, small, and touch no config surface,
-so they fit the automated `fix:` title and churn budget for non-maintainer PRs.
+The sanctioned route for a bug is an issue on the bug template, and the policy
+is explicit that a report neither reserves the work nor authorises a patch:
+accepted fixes are implemented by the maintainer's own agents. Both fixes are
+filed that way and are open:
 
-`attach-stream` cannot go straight to a PR. It adds a config option and a
-protocol variant, and CONTRIBUTING requires a Discussion first for anything
-touching interaction patterns. It is a coherent feature to propose -- raw attach
-is the difference between `tmux attach` and `ssh`, and upstream issue #1393 was
+| issue | branch it corresponds to |
+| --- | --- |
+| [#2992](https://github.com/herdrdev/herdr/issues/2992) | `fix-attach-mouse-capture` |
+| [#2993](https://github.com/herdrdev/herdr/issues/2993) | `fix-attach-wheel-arrows` |
+
+If either is fixed upstream, drop the corresponding commit from the stack on the
+next rebase rather than resolving a conflict against their version of it.
+
+`attach-stream` is further out still. It adds a config option and a protocol
+variant, which needs a Discussion rather than an issue, and upstream #1393 was
 closed without addressing the underlying "no scrollback in an attach window"
-complaint -- but assume we carry it until that conversation happens.
+complaint, so there is no visible appetite. Assume we carry it indefinitely.
 
 ## Rebasing onto a new upstream release
 
