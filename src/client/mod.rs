@@ -1383,6 +1383,7 @@ fn run_client_with_mode(
         initial_terminal_geometry(kitty_graphics_enabled);
 
     // Perform handshake while the stream is still in blocking mode.
+    let mut attach_stream = attach_stream;
     let negotiated_encoding = match do_handshake(
         &mut stream,
         cols,
@@ -1394,6 +1395,44 @@ fn run_client_with_mode(
         attach_stream,
     ) {
         Ok(encoding) => encoding,
+        Err(err) if attach_stream => {
+            // A server older than this client cannot decode the stream launch
+            // mode and drops the connection on the Hello. That pairing is not
+            // exotic: the unit is X-SwitchMethod=keep-old precisely so a
+            // rebuild does not restart the server out from under running
+            // agents, so every upgrade leaves a new client talking to the old
+            // server until someone restarts it deliberately. Falling back to a
+            // rendered attach costs the scrollback until then, which is what
+            // the user had yesterday; refusing to start costs them the window.
+            info!(%err, "server did not accept a stream attach; retrying as a rendered attach");
+            attach_stream = false;
+            let mut retry = match crate::ipc::connect_local_stream(&socket_path) {
+                Ok(retry) => retry,
+                Err(err) => {
+                    eprintln!("herdr: {}", ClientError::ConnectionFailed(err));
+                    std::process::exit(1);
+                }
+            };
+            match do_handshake(
+                &mut retry,
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                requested_encoding,
+                direct_attach_requested,
+                false,
+            ) {
+                Ok(encoding) => {
+                    stream = retry;
+                    encoding
+                }
+                Err(err) => {
+                    eprintln!("herdr: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Err(err) => {
             eprintln!("herdr: {err}");
             std::process::exit(1);
